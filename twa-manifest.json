@@ -1,0 +1,42 @@
+{
+  "alphaDependencies": {
+    "enabled": false
+  },
+  "appVersion": "1.0.0",
+  "appVersionCode": 1,
+  "appVersionName": "1.0.0",
+  "backgroundColor": "#080c11",
+  "display": "standalone",
+  "enableNotifications": false,
+  "enableSiteSettingsShortcut": true,
+  "fallbackType": "customtabs",
+  "features": {
+    "locationDelegation": {
+      "enabled": true
+    }
+  },
+  "fullScopeUrl": "https://3bot.dev/markabati/",
+  "generatorApp": "bubblewrap-cli",
+  "host": "3bot.dev",
+  "iconUrl": "https://3bot.dev/markabati/icon-512.png",
+  "isChromeOSOnly": false,
+  "isMetaQuest": false,
+  "launcherName": "مركبات",
+  "maskableIconUrl": "https://3bot.dev/markabati/icon-512.png",
+  "minSdkVersion": 24,
+  "name": "مركبات",
+  "navigationColor": "#080c11",
+  "navigationColorDark": "#07112E",
+  "orientation": "any",
+  "packageId": "dev.threebot.vehicles",
+  "shortcuts": [],
+  "signingKey": {
+    "alias": "vehicles",
+    "path": "./android.keystore"
+  },
+  "splashScreenFadeOutDuration": 300,
+  "startUrl": "/markabati/",
+  "themeColor": "#080c11",
+  "themeColorDark": "#07112E",
+  "webManifestUrl": "https://3bot.dev/markabati/manifest.json"
+}

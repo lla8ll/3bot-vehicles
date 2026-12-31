@@ -1,0 +1,14 @@
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "dev.threebot.vehicles",
+      "sha256_cert_fingerprints": [
+        "AC:75:5A:6E:92:7E:4C:BE:14:D5:42:51:7D:C0:D6:92:F0:41:96:0C:FD:94:13:F4:E8:D7:6B:43:45:88:53:29"
+      ]
+    }
+  }
+]
