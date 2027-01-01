@@ -1,6 +1,8 @@
 name: android-twa
 
 on:
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       publish_release:
@@ -17,7 +19,9 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     outputs:
       release_tag: ${{ steps.identity.outputs.release_tag }}
       fingerprint: ${{ steps.identity.outputs.fingerprint }}
@@ -34,6 +38,10 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+        with:
+          gradle-version: '8.11.1'
+          cache-disabled: true
       - name: Install Bubblewrap CLI
         run: npm install -g @bubblewrap/cli@1.28.1
       - name: Configure Bubblewrap JDK/Android SDK paths
@@ -47,23 +55,12 @@ jobs:
           sudo ln -sfn /usr/local/lib/android/sdk/cmdline-tools/latest /usr/local/lib/android/sdk/tools || ln -sfn /usr/local/lib/android/sdk/cmdline-tools/latest /usr/local/lib/android/sdk/tools
           sudo ln -sfn /usr/local/lib/android/sdk/cmdline-tools/latest/bin /usr/local/lib/android/sdk/bin || ln -sfn /usr/local/lib/android/sdk/cmdline-tools/latest/bin /usr/local/lib/android/sdk/bin
           ls /usr/local/lib/android/sdk/tools/bin
-      - name: Restore the durable Android release key
-        env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          test -n "$KEYSTORE_BASE64" && test -n "$KEY_PASSWORD"
-          umask 077
-          printf '%s' "$KEYSTORE_BASE64" | base64 -d > android.keystore
-          keytool -list -keystore android.keystore -storepass:env KEY_PASSWORD >/dev/null
-          echo "SIGNING=release" >> "$GITHUB_ENV"
       - name: Accept Android SDK licenses
-        run: yes | /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
-      - name: Build TWA package from approved local icons
-        env:
-          BUBBLEWRAP_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          BUBBLEWRAP_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+      - name: Generate TWA project from approved local icons
         run: |
           set -euo pipefail
           node scripts/check-config.mjs
@@ -81,10 +78,41 @@ jobs:
           trap 'kill "$server" 2>/dev/null || true; cp "$RUNNER_TEMP/twa-original.json" twa-manifest.json' EXIT
           for i in {1..20}; do curl -fsS http://127.0.0.1:4173/icon.png >/dev/null && break; sleep 1; done
           bubblewrap update --skipVersionUpgrade --fetchEngine=node-fetch
-          sed -i 's/jcenter()/mavenCentral()/g' build.gradle
+          sed -i 's/jcenter()/mavenCentral()/g' build.gradle app/build.gradle
+          # GHSA-xxph-c9ww-hj94: select the patched Android Guava release.
+          printf '\n%s\n' 'dependencies { implementation("com.google.guava:guava:33.7.2-android") }' >> app/build.gradle
           grep -F "applicationId \"dev.threebot.vehicles\"" app/build.gradle
           grep -F "android:pathPrefix=\"/markabati/\"" app/src/main/AndroidManifest.xml
-          bubblewrap build --skipPwaValidation
+      - name: Confirm patched Guava is selected in release runtime
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --console=plain :app:dependencyInsight --configuration releaseRuntimeClasspath --dependency com.google.guava:guava | tee "$RUNNER_TEMP/guava-selection.txt"
+          grep -E '^com\.google\.guava:guava:33\.7\.2-android([[:space:]]|$)' "$RUNNER_TEMP/guava-selection.txt"
+      - name: Build unsigned Android release for pull request verification
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          test ! -f android.keystore
+          gradle --no-daemon --console=plain :app:assembleRelease
+          test ! -f android.keystore
+      - name: Restore the durable Android release key
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$KEYSTORE_BASE64" && test -n "$KEY_PASSWORD"
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > android.keystore
+          keytool -list -keystore android.keystore -storepass:env KEY_PASSWORD >/dev/null
+          echo "SIGNING=release" >> "$GITHUB_ENV"
+      - name: Build signed TWA package
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        env:
+          BUBBLEWRAP_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          BUBBLEWRAP_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: bubblewrap build --skipPwaValidation
       - name: Verify signed release identity against assetlinks
         id: identity
         if: env.SIGNING == 'release'
@@ -97,6 +125,7 @@ jobs:
           node scripts/verify-android-release.mjs
           "$ANDROID_BUILD_TOOLS/aapt" dump badging app-release-signed.apk | grep -F "application-label:'مركبات'"
       - name: Upload artifacts
+        if: env.SIGNING == 'release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: 3bot-vehicles-android-${{ env.SIGNING }}
