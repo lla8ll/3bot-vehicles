@@ -42,12 +42,20 @@ jobs:
         with:
           gradle-version: '8.11.1'
           cache-disabled: true
-      - name: Install Bubblewrap CLI
+      - name: Install locked and guarded Bubblewrap for PR verification
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          echo 'b7e2aac36035ff109cf3dd312e206d5b8dc2e0978566dbee18efb1aa86e87b01  scripts/bubblewrap-tooling/package-lock.json' | sha256sum -c -
+          npm ci --prefix scripts/bubblewrap-tooling --ignore-scripts --no-audit --no-fund
+          node scripts/bubblewrap-tooling/guarded-bubblewrap.cjs --self-test
+      - name: Install Bubblewrap CLI for manual signed release
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         run: npm install -g @bubblewrap/cli@1.28.1
       - name: Configure Bubblewrap JDK/Android SDK paths
         run: |
           mkdir -p ~/.bubblewrap
-          SDK_PATH="/usr/local/lib/android/sdk"
+          SDK_PATH="$ANDROID_HOME"
           cat > ~/.bubblewrap/config.json <<EOF
           {"jdkPath":"$JAVA_HOME","androidSdkPath":"$SDK_PATH"}
           EOF
@@ -77,7 +85,11 @@ jobs:
           server=$!
           trap 'kill "$server" 2>/dev/null || true; cp "$RUNNER_TEMP/twa-original.json" twa-manifest.json' EXIT
           for i in {1..20}; do curl -fsS http://127.0.0.1:4173/icon.png >/dev/null && break; sleep 1; done
-          bubblewrap update --skipVersionUpgrade --fetchEngine=node-fetch
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            node scripts/bubblewrap-tooling/guarded-bubblewrap.cjs update --skipVersionUpgrade --fetchEngine=node-fetch
+          else
+            bubblewrap update --skipVersionUpgrade --fetchEngine=node-fetch
+          fi
           sed -i 's/jcenter()/mavenCentral()/g' build.gradle app/build.gradle
           # GHSA-xxph-c9ww-hj94: select the patched Android Guava release.
           printf '\n%s\n' 'dependencies { implementation("com.google.guava:guava:33.7.2-android") }' >> app/build.gradle
@@ -93,8 +105,15 @@ jobs:
         run: |
           set -euo pipefail
           test ! -f android.keystore
-          gradle --no-daemon --console=plain :app:assembleRelease
+          gradle --no-daemon --console=plain :app:assembleRelease :app:bundleRelease
           test ! -f android.keystore
+          apk=app/build/outputs/apk/release/app-release-unsigned.apk
+          aab=app/build/outputs/bundle/release/app-release.aab
+          test -s "$apk" && test -s "$aab"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | grep -F "package: name='dev.threebot.vehicles'"
+          if "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"; then echo "Unexpected signed preview"; exit 1; fi
+          unzip -tq "$aab"
+          if unzip -Z1 "$aab" | grep -Ei '^META-INF/[^/]+\.(RSA|DSA|EC)$'; then echo "Unexpected signed bundle"; exit 1; fi
       - name: Restore the durable Android release key
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         env:
