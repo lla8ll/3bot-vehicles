@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: Publish a NEW Android release (existing tags are immutable)
+        description: Sign and publish a NEW Android release (false = unsigned audit only)
         type: boolean
         default: false
 
@@ -22,11 +22,6 @@ jobs:
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    outputs:
-      release_tag: ${{ steps.identity.outputs.release_tag }}
-      fingerprint: ${{ steps.identity.outputs.fingerprint }}
-      apk_sha256: ${{ steps.identity.outputs.apk_sha256 }}
-      aab_sha256: ${{ steps.identity.outputs.aab_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -42,16 +37,14 @@ jobs:
         with:
           gradle-version: '8.11.1'
           cache-disabled: true
-      - name: Install locked and guarded Bubblewrap for PR verification
-        if: github.event_name == 'pull_request'
+      - name: Verify source signing isolation policy
+        run: node scripts/check-isolated-workflow.mjs
+      - name: Install locked and guarded Bubblewrap (no release key)
         run: |
           set -euo pipefail
           echo 'b7e2aac36035ff109cf3dd312e206d5b8dc2e0978566dbee18efb1aa86e87b01  scripts/bubblewrap-tooling/package-lock.json' | sha256sum -c -
           npm ci --prefix scripts/bubblewrap-tooling --ignore-scripts --no-audit --no-fund
           node scripts/bubblewrap-tooling/guarded-bubblewrap.cjs --self-test
-      - name: Install Bubblewrap CLI for manual signed release
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-        run: npm install -g @bubblewrap/cli@1.28.1
       - name: Configure Bubblewrap JDK/Android SDK paths
         run: |
           mkdir -p ~/.bubblewrap
@@ -85,11 +78,7 @@ jobs:
           server=$!
           trap 'kill "$server" 2>/dev/null || true; cp "$RUNNER_TEMP/twa-original.json" twa-manifest.json' EXIT
           for i in {1..20}; do curl -fsS http://127.0.0.1:4173/icon.png >/dev/null && break; sleep 1; done
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            node scripts/bubblewrap-tooling/guarded-bubblewrap.cjs update --skipVersionUpgrade --fetchEngine=node-fetch
-          else
-            bubblewrap update --skipVersionUpgrade --fetchEngine=node-fetch
-          fi
+          node scripts/bubblewrap-tooling/guarded-bubblewrap.cjs update --skipVersionUpgrade --fetchEngine=node-fetch
           sed -i 's/jcenter()/mavenCentral()/g' build.gradle app/build.gradle
           # GHSA-xxph-c9ww-hj94: select the patched Android Guava release.
           printf '\n%s\n' 'dependencies { implementation("com.google.guava:guava:33.7.2-android") }' >> app/build.gradle
@@ -100,8 +89,7 @@ jobs:
           set -euo pipefail
           gradle --no-daemon --console=plain :app:dependencyInsight --configuration releaseRuntimeClasspath --dependency com.google.guava:guava | tee "$RUNNER_TEMP/guava-selection.txt"
           grep -E '^com\.google\.guava:guava:33\.7\.2-android([[:space:]]|$)' "$RUNNER_TEMP/guava-selection.txt"
-      - name: Build unsigned Android release for pull request verification
-        if: github.event_name == 'pull_request'
+      - name: Build and verify unsigned Android release
         run: |
           set -euo pipefail
           test ! -f android.keystore
@@ -110,12 +98,83 @@ jobs:
           apk=app/build/outputs/apk/release/app-release-unsigned.apk
           aab=app/build/outputs/bundle/release/app-release.aab
           test -s "$apk" && test -s "$aab"
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | grep -F "package: name='dev.threebot.vehicles'"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | grep -F "package: name='dev.threebot.vehicles' versionCode='$(jq -r .appVersionCode twa-manifest.json)' versionName='$(jq -r .appVersion twa-manifest.json)'"
           if "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"; then echo "Unexpected signed preview"; exit 1; fi
           unzip -tq "$aab"
           if unzip -Z1 "$aab" | grep -Ei '^META-INF/[^/]+\.(RSA|DSA|EC)$'; then echo "Unexpected signed bundle"; exit 1; fi
-      - name: Restore the durable Android release key
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      - name: Prepare unsigned inputs for isolated signing
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release
+        run: |
+          set -euo pipefail
+          mkdir unsigned-release
+          cp app/build/outputs/apk/release/app-release-unsigned.apk unsigned-release/preview.apk
+          cp app/build/outputs/bundle/release/app-release.aab unsigned-release/preview.aab
+          (cd unsigned-release && sha256sum preview.apk preview.aab > SHA256SUMS)
+      - name: Upload unsigned signing inputs
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: 3bot-vehicles-android-unsigned
+          path: unsigned-release/
+          retention-days: 1
+          if-no-files-found: error
+  sign:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      release_tag: ${{ steps.identity.outputs.release_tag }}
+      fingerprint: ${{ steps.identity.outputs.fingerprint }}
+      apk_sha256: ${{ steps.identity.outputs.apk_sha256 }}
+      aab_sha256: ${{ steps.identity.outputs.aab_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Prepare exact Android signing tools (before key access)
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "build-tools;35.0.0"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: 3bot-vehicles-android-unsigned
+          path: unsigned-release
+      - name: Verify unsigned inputs and production association before key access
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          test "$(find unsigned-release -maxdepth 1 -type f | wc -l)" = 3
+          (cd unsigned-release && sha256sum preview.apk preview.aab | cmp SHA256SUMS -)
+          version="$(jq -r .appVersion twa-manifest.json)"
+          code="$(jq -r .appVersionCode twa-manifest.json)"
+          "$tools/aapt" dump badging unsigned-release/preview.apk | grep -F "package: name='dev.threebot.vehicles' versionCode='$code' versionName='$version'"
+          if "$tools/apksigner" verify unsigned-release/preview.apk; then echo "unexpected signed input"; exit 1; fi
+          unzip -tq unsigned-release/preview.aab
+          if unzip -Z1 unsigned-release/preview.aab | grep -Ei '^META-INF/[^/]+\.(RSA|DSA|EC)$'; then echo "unexpected signed bundle"; exit 1; fi
+          bundletool="$RUNNER_TEMP/bundletool-all-1.18.3.jar"
+          curl -fsSL --retry 2 https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar -o "$bundletool"
+          printf '%s  %s\n' 'a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29' "$bundletool" | sha256sum -c -
+          java -jar "$bundletool" validate --bundle=unsigned-release/preview.aab
+          test "$(java -jar "$bundletool" dump manifest --bundle=unsigned-release/preview.aab --xpath=/manifest/@package)" = dev.threebot.vehicles
+          test "$(java -jar "$bundletool" dump manifest --bundle=unsigned-release/preview.aab --xpath=/manifest/@android:versionCode)" = "$code"
+          test "$(java -jar "$bundletool" dump manifest --bundle=unsigned-release/preview.aab --xpath=/manifest/@android:versionName)" = "$version"
+          curl -fsS --retry 3 https://3bot.dev/.well-known/assetlinks.json -o "$RUNNER_TEMP/assetlinks.json"
+          jq -e --arg p 'dev.threebot.vehicles' '[.[] | select(.target.package_name == $p) | .target.sha256_cert_fingerprints[]] | sort' "$RUNNER_TEMP/assetlinks.json" > "$RUNNER_TEMP/live-pins.json"
+          jq -e --arg p 'dev.threebot.vehicles' '[.[] | select(.target.package_name == $p) | .target.sha256_cert_fingerprints[]] | sort' public/.well-known/assetlinks.json > "$RUNNER_TEMP/source-pins.json"
+          cmp "$RUNNER_TEMP/live-pins.json" "$RUNNER_TEMP/source-pins.json"
+          test "$(jq length "$RUNNER_TEMP/source-pins.json")" -gt 0
+      - name: Restore existing durable key, sign, and remove key material
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
@@ -123,41 +182,39 @@ jobs:
           set -euo pipefail
           test -n "$KEYSTORE_BASE64" && test -n "$KEY_PASSWORD"
           umask 077
-          printf '%s' "$KEYSTORE_BASE64" | base64 -d > android.keystore
-          keytool -list -keystore android.keystore -storepass:env KEY_PASSWORD >/dev/null
-          echo "SIGNING=release" >> "$GITHUB_ENV"
-      - name: Build signed TWA package
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-        env:
-          BUBBLEWRAP_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          BUBBLEWRAP_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: bubblewrap build --skipPwaValidation
+          key_dir="$(mktemp -d "$RUNNER_TEMP/vehicles-signing.XXXXXX")"
+          trap 'rm -rf "$key_dir"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$key_dir/android.keystore"
+          unset KEYSTORE_BASE64
+          test "$(jq -r .signingKey.alias twa-manifest.json)" = 'vehicles'
+          keytool -exportcert -rfc -keystore "$key_dir/android.keystore" -alias 'vehicles' -storepass:env KEY_PASSWORD > "$key_dir/cert.pem"
+          actual="$(openssl x509 -in "$key_dir/cert.pem" -noout -fingerprint -sha256 | cut -d= -f2)"
+          jq -e --arg cert "$actual" 'index($cert) != null' "$RUNNER_TEMP/source-pins.json" > /dev/null
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/zipalign" -f 4 unsigned-release/preview.apk "$key_dir/aligned.apk"
+          "$tools/apksigner" sign --ks "$key_dir/android.keystore" --ks-key-alias 'vehicles' --ks-pass env:KEY_PASSWORD --key-pass env:KEY_PASSWORD --out app-release-signed.apk "$key_dir/aligned.apk"
+          jarsigner -keystore "$key_dir/android.keystore" -storepass:env KEY_PASSWORD -keypass:env KEY_PASSWORD -signedjar app-release-bundle.aab unsigned-release/preview.aab 'vehicles'
+          unset KEY_PASSWORD
       - name: Verify signed release identity against assetlinks
         id: identity
-        if: env.SIGNING == 'release'
         run: |
           set -euo pipefail
-          export ANDROID_BUILD_TOOLS="$(find /usr/local/lib/android/sdk/build-tools -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          export ANDROID_BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
           export BUNDLETOOL_JAR="$RUNNER_TEMP/bundletool-all-1.18.3.jar"
-          curl --fail --location --retry 2 --silent --show-error https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar -o "$BUNDLETOOL_JAR"
-          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $BUNDLETOOL_JAR" | sha256sum -c -
           node scripts/verify-android-release.mjs
           "$ANDROID_BUILD_TOOLS/aapt" dump badging app-release-signed.apk | grep -F "application-label:'مركبات'"
-      - name: Upload artifacts
-        if: env.SIGNING == 'release'
+      - name: Upload signed artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: 3bot-vehicles-android-${{ env.SIGNING }}
+          name: 3bot-vehicles-android-release
           path: |
             app-release-bundle.aab
             app-release-signed.apk
+          retention-days: 1
           if-no-files-found: error
-      - name: Remove local signing material
-        if: always()
-        run: rm -f android.keystore
   publish:
-    needs: build
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main' && needs.build.outputs.release_tag != ''
+    needs: sign
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main' && needs.sign.outputs.release_tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -174,10 +231,10 @@ jobs:
       - name: Publish a new GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERIFIED_RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
-          VERIFIED_FINGERPRINT: ${{ needs.build.outputs.fingerprint }}
-          APK_SHA256: ${{ needs.build.outputs.apk_sha256 }}
-          AAB_SHA256: ${{ needs.build.outputs.aab_sha256 }}
+          VERIFIED_RELEASE_TAG: ${{ needs.sign.outputs.release_tag }}
+          VERIFIED_FINGERPRINT: ${{ needs.sign.outputs.fingerprint }}
+          APK_SHA256: ${{ needs.sign.outputs.apk_sha256 }}
+          AAB_SHA256: ${{ needs.sign.outputs.aab_sha256 }}
         run: |
           set -euo pipefail
           tag="$(node scripts/verify-android-release.mjs --check-new-tag)"
